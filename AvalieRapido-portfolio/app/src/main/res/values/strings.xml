@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">AvalieAí Demo</string>
+    <string name="nfc_service_description">Cartão NFC AvalieAí (NDEF)</string>
+    <string name="nfc_aid_group_description">Tag NFC NDEF - AvalieAí</string>
+    <string name="tile_quick_card_label">AvalieAí</string>
+</resources>

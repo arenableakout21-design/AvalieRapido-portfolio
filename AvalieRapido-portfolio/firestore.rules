@@ -1,0 +1,231 @@
+rules_version = '2';
+
+// ===============================================================
+// Assumed Data Model — AvalieAí (NFC + QR Code Digital Black Card Wallet)
+// ===============================================================
+//
+// Security Architecture:
+//   Strictly single-user tenant isolation. Every document is scoped under
+//   users/{userId} and accessible ONLY to the authenticated owner whose
+//   Firebase Auth UID matches {userId}. No cross-user reads, no top-level
+//   user enumeration, and no public/unauthenticated access.
+//
+// Collection: users
+// Document ID: {userId} (must match request.auth.uid)
+// Contains PII (businessEmail) — owner-only `get`, NO `list`.
+// Fields:
+//   - displayName: string (required, 1..80 chars) - Business or owner display name
+//   - businessEmail: string (optional, 0..120 chars) - Optional contact/business email
+//   - monthlyGoal: int (required, 5..100000) - Monthly NFC/QR tap goal
+//   - activeCardId: string (optional, 0..64 chars) - Currently selected active card ID
+//   - dailyTaps: map (optional, max 400 keys) - ISO date (YYYY-MM-DD) to tap count map
+//   - updatedAt: timestamp (required, must equal request.time / serverTimestamp)
+//
+// Subcollection: users/{userId}/cards
+// Document ID: {cardId} (must match data.id, 1..64 chars)
+// Owner-only `read` (get, list), `create`, `update`, `delete`.
+// Fields:
+//   - id: string (required, immutable, 1..64 chars, must equal {cardId})
+//   - title: string (required, 1..80 chars) - Card title
+//   - subtitle: string (optional, 0..140 chars) - Card subtitle / call to action
+//   - url: string (required, 0..500 chars, blocks dangerous URI schemes) - Target link
+//   - badgeLabel: string (optional, 0..40 chars) - Card category badge text
+//   - theme: string (required, 1..32 chars) - CardTheme identifier
+//   - icon: string (required, 1..32 chars) - CardIcon identifier
+//   - texture: string (required, 1..32 chars) - CardTexture identifier
+//   - showStars: bool (required) - Whether to display 5-star review badge
+//   - ratingScore: string (optional, 0..10 chars) - Displayed rating string (e.g. "4.9")
+//   - showChip: bool (required) - Whether to display metallic EMV chip graphic
+//   - defaultToQr: bool (required) - Whether card opens flipped to QR side by default
+//   - logoStyle: string (required, 1..32 chars) - LogoStyle identifier
+//   - logoBase64: string (optional, 0..180000 chars) - Compressed WebP/PNG logo payload
+//   - nfcTapCount: int (required, 0..10000000) - Cumulative NFC tap counter
+//   - orderIndex: int (required, 0..500) - Card display order in wallet
+//   - updatedAt: timestamp (required, must equal request.time / serverTimestamp)
+//
+// ===============================================================
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ===============================================================
+    // Helper Functions
+    // ===============================================================
+
+    // Verify the request comes from an authenticated Firebase Auth user.
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    // Verify the authenticated user owns the target tenant path.
+    function isOwner(userId) {
+      return isAuthenticated() && request.auth.uid == userId;
+    }
+
+    // Enforce strict schema: reject any undocumented/extra fields.
+    function hasOnlyAllowedFields(data, fields) {
+      return data.keys().hasOnly(fields);
+    }
+
+    // Enforce presence of all mandatory fields on both create and update.
+    function hasRequiredFields(data, fields) {
+      return data.keys().hasAll(fields);
+    }
+
+    // Prevent mutation of immutable fields on update.
+    function areImmutableFieldsUnchanged(fields) {
+      return !request.resource.data.diff(resource.data).affectedKeys().hasAny(fields);
+    }
+
+    // Validate required string type and UTF-8 character bounds.
+    function isValidString(val, minLen, maxLen) {
+      return val is string &&
+             val.size() >= minLen &&
+             val.size() <= maxLen;
+    }
+
+    // Validate optional string: either omitted or a bounded string.
+    function isValidOptionalString(data, field, minLen, maxLen) {
+      return !(field in data) ||
+             isValidString(data[field], minLen, maxLen);
+    }
+
+    // Validate required 64-bit integer within inclusive bounds.
+    function isValidIntRange(val, minVal, maxVal) {
+      return val is int &&
+             val >= minVal &&
+             val <= maxVal;
+    }
+
+    // Validate optional map with bounded key count.
+    function isValidOptionalMap(data, field, maxKeys) {
+      return !(field in data) ||
+             (data[field] is map && data[field].size() <= maxKeys);
+    }
+
+    // Validate URL string length and block script/data injection URI schemes.
+    function isSafeUrlString(val, minLen, maxLen) {
+      return isValidString(val, minLen, maxLen) &&
+             !val.trim().lower().matches('(?s)^(javascript|vbscript|data):.*');
+    }
+
+    // Require FieldValue.serverTimestamp() to prevent client timestamp spoofing.
+    function isServerTimestamp(val) {
+      return val is timestamp && val == request.time;
+    }
+
+    // ===============================================================
+    // Domain Validators (Invoked on BOTH create and update)
+    // ===============================================================
+
+    function isValidUserProfile(data) {
+      return hasOnlyAllowedFields(data, [
+               'displayName',
+               'businessEmail',
+               'monthlyGoal',
+               'activeCardId',
+               'dailyTaps',
+               'updatedAt'
+             ]) &&
+             hasRequiredFields(data, [
+               'displayName',
+               'monthlyGoal',
+               'updatedAt'
+             ]) &&
+             isValidString(data.displayName, 1, 80) &&
+             isValidOptionalString(data, 'businessEmail', 0, 120) &&
+             isValidIntRange(data.monthlyGoal, 5, 100000) &&
+             isValidOptionalString(data, 'activeCardId', 0, 64) &&
+             isValidOptionalMap(data, 'dailyTaps', 400) &&
+             isServerTimestamp(data.updatedAt);
+    }
+
+    function isValidCard(data, cardId) {
+      return hasOnlyAllowedFields(data, [
+               'id',
+               'title',
+               'subtitle',
+               'url',
+               'badgeLabel',
+               'theme',
+               'icon',
+               'texture',
+               'showStars',
+               'ratingScore',
+               'showChip',
+               'defaultToQr',
+               'logoStyle',
+               'logoBase64',
+               'nfcTapCount',
+               'orderIndex',
+               'updatedAt'
+             ]) &&
+             hasRequiredFields(data, [
+               'id',
+               'title',
+               'url',
+               'theme',
+               'icon',
+               'texture',
+               'showStars',
+               'showChip',
+               'defaultToQr',
+               'logoStyle',
+               'nfcTapCount',
+               'orderIndex',
+               'updatedAt'
+             ]) &&
+             isValidString(data.id, 1, 64) &&
+             data.id == cardId &&
+             isValidString(data.title, 1, 80) &&
+             isValidOptionalString(data, 'subtitle', 0, 140) &&
+             isSafeUrlString(data.url, 0, 500) &&
+             isValidOptionalString(data, 'badgeLabel', 0, 40) &&
+             isValidString(data.theme, 1, 32) &&
+             isValidString(data.icon, 1, 32) &&
+             isValidString(data.texture, 1, 32) &&
+             data.showStars is bool &&
+             isValidOptionalString(data, 'ratingScore', 0, 10) &&
+             data.showChip is bool &&
+             data.defaultToQr is bool &&
+             isValidString(data.logoStyle, 1, 32) &&
+             isValidOptionalString(data, 'logoBase64', 0, 180000) &&
+             isValidIntRange(data.nfcTapCount, 0, 10000000) &&
+             isValidIntRange(data.orderIndex, 0, 500) &&
+             isServerTimestamp(data.updatedAt);
+    }
+
+    // ===============================================================
+    // Collection Rules
+    // ===============================================================
+
+    match /users/{userId} {
+      // Single-document read for owner only; explicitly deny collection listing
+      // so authenticated users cannot enumerate other user profiles or PII.
+      allow get: if isOwner(userId);
+      allow list: if false;
+
+      allow create: if isOwner(userId) && isValidUserProfile(request.resource.data);
+      allow update: if isOwner(userId) && isValidUserProfile(request.resource.data);
+      allow delete: if isOwner(userId);
+
+      // User's digital Black cards subcollection (supports get + list queries).
+      match /cards/{cardId} {
+        allow read: if isOwner(userId);
+        allow create: if isOwner(userId) && isValidCard(request.resource.data, cardId);
+        allow update: if isOwner(userId) &&
+                         areImmutableFieldsUnchanged(['id']) &&
+                         isValidCard(request.resource.data, cardId);
+        allow delete: if isOwner(userId);
+      }
+    }
+
+    // ===============================================================
+    // Default Deny (Catch-All)
+    // ===============================================================
+
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
